@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import torchvision
 
 import copy
+import math
 
 from .dfine_utils import bbox2distance
 from .box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
@@ -71,16 +72,69 @@ class RTv4Criterion(nn.Module):
         self.use_uni_set = use_uni_set
 
         self.distill_adaptive_params = distill_adaptive_params
+        self._last_has_fg = False
+
+    @torch.no_grad()
+    def _build_fg_bg_masks(self, targets, feat_hw, device):
+        """Build foreground area-inverse soft mask and background mask on the F5 grid.
+
+        Targets use DETR-normalized (cx, cy, w, h) GT boxes. Each grid cell covered by
+        a box gets weight 1 / sqrt(box_area_in_cells); overlapping boxes take the
+        max value; the center cell of tiny objects is force-activated.
+        """
+        H5, W5 = feat_hw
+        B = len(targets)
+        M_fg = torch.zeros((B, H5, W5), dtype=torch.float32, device=device)
+
+        for b, t in enumerate(targets):
+            boxes = t.get('boxes', None)
+            if boxes is None or boxes.numel() == 0:
+                continue
+
+            cx = boxes[:, 0] * W5
+            cy = boxes[:, 1] * H5
+            bw = boxes[:, 2] * W5
+            bh = boxes[:, 3] * H5
+
+            x1 = torch.floor(cx - 0.5 * bw).long().clamp(0, W5 - 1)
+            x2 = torch.ceil(cx + 0.5 * bw).long().clamp(0, W5 - 1)
+            y1 = torch.floor(cy - 0.5 * bh).long().clamp(0, H5 - 1)
+            y2 = torch.ceil(cy + 0.5 * bh).long().clamp(0, H5 - 1)
+            cx_idx = cx.long().clamp(0, W5 - 1)
+            cy_idx = cy.long().clamp(0, H5 - 1)
+
+            for i in range(boxes.shape[0]):
+                area_cells = float((x2[i] - x1[i] + 1) * (y2[i] - y1[i] + 1))
+                w_val = 1.0 / math.sqrt(max(area_cells, 1.0))
+
+                # Overlaps take the max value to avoid gradient explosion on dense objects
+                patch = M_fg[b, y1[i]:y2[i] + 1, x1[i]:x2[i] + 1]
+                M_fg[b, y1[i]:y2[i] + 1, x1[i]:x2[i] + 1] = torch.clamp(patch, min=w_val)
+
+                # Force-activate the center cell for tiny objects
+                if M_fg[b, cy_idx[i], cx_idx[i]] < w_val:
+                    M_fg[b, cy_idx[i], cx_idx[i]] = w_val
+
+        M_bg = (M_fg == 0).float()
+        return M_fg, M_bg
 
 
     def loss_distillation(self, outputs, targets, indices, num_boxes, **kwargs):
         student_feature_map = outputs.get('student_distill_output')
         teacher_feature_map = outputs.get('teacher_encoder_output')
 
+        adaptive_cfg = self.distill_adaptive_params or {}
+        decoupled = adaptive_cfg.get('decoupled', False)
+
         if student_feature_map is None or teacher_feature_map is None:
-            return {'loss_distill': torch.tensor(0.0,
-                                                 device=student_feature_map.device if student_feature_map is not None else torch.device(
-                                                     'cuda'), requires_grad=True)}
+            # NOTE: do NOT touch self._last_has_fg here: the aux/pre/enc/dn branches also
+            # call this method (without student features) AFTER the main loss, and must
+            # not overwrite the fresh foreground flag set by the main-branch call.
+            device = student_feature_map.device if student_feature_map is not None else torch.device('cuda')
+            zero = torch.tensor(0.0, device=device, requires_grad=True)
+            if decoupled:
+                return {'loss_distill_fg': zero, 'loss_distill_bg': zero.clone()}
+            return {'loss_distill': zero}
 
         # _logger.info(f"[RTv4Criterion] Student feature map shape: {student_feature_map.shape}")
         # _logger.info(f"[RTv4Criterion] Teacher feature map shape: {teacher_feature_map.shape}")
@@ -103,16 +157,41 @@ class RTv4Criterion(nn.Module):
                                                 mode='bilinear',
                                                 align_corners=False)
 
-        student_output_flat = student_feature_map.flatten(2).permute(0, 2, 1)
-        teacher_output_flat = teacher_feature_map.flatten(2).permute(0, 2, 1)
+        if not decoupled:
+            # Original single-path uniform cosine distillation loss
+            self._last_has_fg = True
+            student_output_flat = student_feature_map.flatten(2).permute(0, 2, 1)
+            teacher_output_flat = teacher_feature_map.flatten(2).permute(0, 2, 1)
 
-        student_output_norm = F.normalize(student_output_flat, p=2, dim=-1)
-        teacher_output_norm = F.normalize(teacher_output_flat, p=2, dim=-1)
+            student_output_norm = F.normalize(student_output_flat, p=2, dim=-1)
+            teacher_output_norm = F.normalize(teacher_output_flat, p=2, dim=-1)
 
-        cos_sim = F.cosine_similarity(student_output_norm, teacher_output_norm, dim=-1)
-        loss_distill = (1 - cos_sim).mean()
+            cos_sim = F.cosine_similarity(student_output_norm, teacher_output_norm, dim=-1)
+            loss_distill = (1 - cos_sim).mean()
 
-        return {'loss_distill': loss_distill}
+            return {'loss_distill': loss_distill}
+
+        # ------------------- FG/BG decoupled distillation loss -------------------
+        # Per-pixel cosine distance map [B, H5, W5]
+        student_norm = F.normalize(student_feature_map, p=2, dim=1)
+        teacher_norm = F.normalize(teacher_feature_map.detach(), p=2, dim=1)
+        loss_map = 1.0 - (student_norm * teacher_norm).sum(dim=1)
+
+        M_fg, M_bg = self._build_fg_bg_masks(targets, (H_s, W_s), student_feature_map.device)
+        fg_denom = M_fg.sum()
+        bg_denom = M_bg.sum()
+
+        has_fg = bool((fg_denom > 1e-6).item())
+        has_bg = bool((bg_denom > 1e-6).item())
+        self._last_has_fg = has_fg
+
+        # Keep the graph connected on empty masks to avoid DDP unused-parameter errors
+        zero_keep_graph = student_feature_map.sum() * 0.0
+
+        loss_fg = (loss_map * M_fg).sum() / (fg_denom + 1e-6) if has_fg else zero_keep_graph
+        loss_bg = (loss_map * M_bg).sum() / (bg_denom + 1e-6) if has_bg else zero_keep_graph + 0.0
+
+        return {'loss_distill_fg': loss_fg, 'loss_distill_bg': loss_bg}
 
 
     def _get_distillation_weight_for_epoch(self) -> float:
@@ -374,7 +453,12 @@ class RTv4Criterion(nn.Module):
             # TODO, indices and num_box are different from RT-DETRv2
             if loss_name == 'distill':
                 l_dict = self.get_loss(loss_name, outputs, targets, None, None, **kwargs)
-                if 'loss_distill' in l_dict and l_dict['loss_distill'] != 0:
+                if 'loss_distill_fg' in l_dict or 'loss_distill_bg' in l_dict:
+                    # FG/BG decoupled: weight each path independently
+                    for k in ('loss_distill_fg', 'loss_distill_bg'):
+                        if k in l_dict:
+                            l_dict[k] = l_dict[k] * self.weight_dict.get(k, 1.0)
+                elif 'loss_distill' in l_dict and l_dict['loss_distill'] != 0:
                     dynamic_weight = self._get_distillation_weight_for_epoch()
                     l_dict['loss_distill'] = l_dict['loss_distill'] * dynamic_weight
                 losses.update(l_dict)

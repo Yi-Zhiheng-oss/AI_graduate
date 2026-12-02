@@ -31,8 +31,15 @@ class RTv4(nn.Module):
         # tuple: (fpn_features, student_distill_output) or fpn_features (list) if not training or distillation is off.
 
         student_distill_output = None
+        raw_f5_output = None
         if self.training and isinstance(encoder_output, tuple) and len(encoder_output) == 2:
-            x_fpn_features, student_distill_output = encoder_output
+            x_fpn_features, distill_info = encoder_output
+            if isinstance(distill_info, dict):
+                student_distill_output = distill_info.get('student_feat')
+                raw_f5_output = distill_info.get('raw_f5')
+            else:
+                # backward compatibility: plain projected feature
+                student_distill_output = distill_info
         else:
             x_fpn_features = encoder_output
 
@@ -41,6 +48,8 @@ class RTv4(nn.Module):
         if self.training and student_distill_output is not None and teacher_encoder_output is not None:
             x_decoder_out['student_distill_output'] = student_distill_output
             x_decoder_out['teacher_encoder_output'] = teacher_encoder_output
+            if raw_f5_output is not None:
+                x_decoder_out['distill_raw_f5'] = raw_f5_output
 
         return x_decoder_out
 

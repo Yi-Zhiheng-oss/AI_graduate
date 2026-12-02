@@ -6,6 +6,15 @@ __pycache__/
 # PDF documents (excluded, e.g. RT-DETRv4.pdf)
 *.pdf
 
+# Training outputs and pretrained weights (excluded from version control)
+outputs/
+pretrain/
+logs/
+
+# Project local docs (excluded from version control)
+RT-DETRv4 创新改进方案SKILL.md
+工程改造详细方案文档（创新点二 + 创新点四）.md
+
 # C extensions
 *.so
 

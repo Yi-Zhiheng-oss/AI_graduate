@@ -20,6 +20,66 @@ from .det_engine import train_one_epoch, evaluate
 from ..optim.lr_scheduler import FlatCosineLRScheduler
 
 
+class DecoupledGAMController:
+    """FG/BG-Decoupled Gradient Adaptive Modulation controller.
+
+    At the end of each epoch, independently updates the foreground / background
+    distillation weights (lambda_fg, lambda_bg) in `criterion.weight_dict`
+    following the remote-boundary feedback rule, so that the F5 gradient
+    ratios r_fg / r_bg converge to their target bands [rho-delta, rho+delta].
+    """
+
+    def __init__(self, cfg: dict):
+        cfg = cfg or {}
+        self.enabled = cfg.get('enabled', False) and cfg.get('decoupled', False)
+        self.rho_fg = float(cfg.get('rho_fg', 20.0))
+        self.delta_fg = float(cfg.get('delta_fg', 5.0))
+        self.min_w_fg = float(cfg.get('min_weight_fg', 0.5))
+        self.max_w_fg = float(cfg.get('max_weight_fg', 100.0))
+
+        self.rho_bg = float(cfg.get('rho_bg', 2.0))
+        self.delta_bg = float(cfg.get('delta_bg', 1.0))
+        self.min_w_bg = float(cfg.get('min_weight_bg', 0.0))
+        self.max_w_bg = float(cfg.get('max_weight_bg', 10.0))
+
+    @staticmethod
+    def _boundary_update(lam: float, r_avg, rho: float, delta: float, min_w: float, max_w: float) -> float:
+        if r_avg is None or r_avg <= 1e-6:
+            return lam
+        if r_avg > rho + delta:
+            new_lam = lam * ((rho - delta) / r_avg)
+        elif r_avg < rho - delta:
+            new_lam = lam * ((rho + delta) / r_avg)
+        else:
+            new_lam = lam
+        return float(max(min_w, min(max_w, new_lam)))
+
+    def step_epoch(self, criterion, gam_stats: dict):
+        if not self.enabled or not gam_stats:
+            return None
+
+        wd = criterion.weight_dict
+        cur_fg = float(wd.get('loss_distill_fg', 15.0))
+        cur_bg = float(wd.get('loss_distill_bg', 1.0))
+
+        new_fg = self._boundary_update(
+            cur_fg, gam_stats.get('avg_r_fg'), self.rho_fg, self.delta_fg, self.min_w_fg, self.max_w_fg
+        )
+        new_bg = self._boundary_update(
+            cur_bg, gam_stats.get('avg_r_bg'), self.rho_bg, self.delta_bg, self.min_w_bg, self.max_w_bg
+        )
+
+        wd['loss_distill_fg'] = new_fg
+        wd['loss_distill_bg'] = new_bg
+
+        return {
+            'avg_r_fg': gam_stats.get('avg_r_fg'),
+            'avg_r_bg': gam_stats.get('avg_r_bg'),
+            'lambda_fg': new_fg,
+            'lambda_bg': new_bg,
+        }
+
+
 class DetSolver(BaseSolver):
 
     def fit(self, ):
@@ -62,6 +122,11 @@ class DetSolver(BaseSolver):
         best_stat_print = best_stat.copy()
         start_time = time.time()
         start_epoch = self.last_epoch + 1
+
+        # FG/BG-Decoupled GAM controller
+        adaptive_cfg = getattr(self.criterion, 'distill_adaptive_params', None) or {}
+        decoupled_gam = DecoupledGAMController(adaptive_cfg)
+
         for epoch in range(start_epoch, args.epoches):
 
             self.train_dataloader.set_epoch(epoch)
@@ -92,12 +157,28 @@ class DetSolver(BaseSolver):
                 teacher_model=self.teacher_model, # NEW: Pass teacher model to train_one_epoch
             )
 
-            if not self.self_lr_scheduler:  # update by epoch 
+            # FG/BG-Decoupled GAM: pop stats (avoid polluting JSON logs) and update lambda_fg / lambda_bg.
+            # Runs on all ranks so that every process keeps an identical criterion.weight_dict.
+            gam_stats = train_stats.pop('gam_stats', None)
+            if decoupled_gam.enabled and gam_stats is not None:
+                gam_log = decoupled_gam.step_epoch(self.criterion, gam_stats)
+                if dist_utils.is_main_process() and gam_log is not None:
+                    r_fg_str = f"{gam_log['avg_r_fg']:.2f}%" if gam_log['avg_r_fg'] is not None else "N/A"
+                    r_bg_str = f"{gam_log['avg_r_bg']:.2f}%" if gam_log['avg_r_bg'] is not None else "N/A"
+                    print(
+                        f"[Epoch {epoch}] Decoupled GAM | "
+                        f"r_fg={r_fg_str} -> w_fg={gam_log['lambda_fg']:.4f} | "
+                        f"r_bg={r_bg_str} -> w_bg={gam_log['lambda_bg']:.4f}"
+                    )
+
+            if not self.self_lr_scheduler:  # update by epoch
                 if self.lr_warmup_scheduler is None or self.lr_warmup_scheduler.finished():
                     self.lr_scheduler.step()
 
             self.last_epoch += 1
-            if dist_utils.is_main_process() and hasattr(self.criterion, 'distill_adaptive_params') and \
+            # Original single-path GAM: skip entirely when FG/BG-Decoupled GAM is enabled
+            if dist_utils.is_main_process() and not decoupled_gam.enabled and \
+                hasattr(self.criterion, 'distill_adaptive_params') and \
                 self.criterion.distill_adaptive_params and self.criterion.distill_adaptive_params.get('enabled', False):
 
                 params = self.criterion.distill_adaptive_params
@@ -254,4 +335,20 @@ class DetSolver(BaseSolver):
                 v = dist_utils.de_parallel(v)
                 state[k] = v.state_dict()
 
+        # Persist adaptive distill weights (lambda_fg / lambda_bg) so that
+        # resuming training does not reset them to the initial values.
+        criterion = getattr(self, 'criterion', None)
+        if criterion is not None and getattr(criterion, 'weight_dict', None) is not None:
+            state['criterion_weight_dict'] = {k: float(v) for k, v in criterion.weight_dict.items()}
+
         return state
+
+    def load_state_dict(self, state):
+        """Load state dict, train/eval"""
+        super().load_state_dict(state)
+
+        if 'criterion_weight_dict' in state:
+            criterion = getattr(self, 'criterion', None)
+            if criterion is not None and getattr(criterion, 'weight_dict', None) is not None:
+                criterion.weight_dict.update(state['criterion_weight_dict'])
+                print('Load criterion_weight_dict (adaptive distill weights restored)')

@@ -39,6 +39,39 @@ def _compute_encoder_transformer_grad_percentage(model: torch.nn.Module) -> floa
     return 100.0 * enc_l1 / total_l1
 
 
+def _probe_decoupled_grads(loss_dict, criterion, raw_f5, scaler):
+    """Probe L1 grad norms of det / fg-distill / bg-distill losses w.r.t. the raw F5 node.
+
+    The distill losses in `loss_dict` are already weighted inside criterion.forward
+    (`already_weighted=True`). AMP-safe: every loss is scaled by the same GradScaler
+    factor, which cancels out in the ratio.
+    Returns (n_det, n_fg, n_bg) or None if probing is not applicable this step.
+    """
+    if raw_f5 is None or not raw_f5.requires_grad:
+        return None
+
+    l_fg = loss_dict.get('loss_distill_fg', None)
+    l_bg = loss_dict.get('loss_distill_bg', None)
+    l_det = sum(v for k, v in loss_dict.items()
+                if k not in ('loss_distill_fg', 'loss_distill_bg', 'loss_distill'))
+
+    def _scale(t):
+        return scaler.scale(t) if scaler is not None else t
+
+    has_fg = getattr(criterion, '_last_has_fg', False)
+
+    g_det = torch.autograd.grad(_scale(l_det), raw_f5, retain_graph=True, allow_unused=True)[0]
+    g_fg = (torch.autograd.grad(_scale(l_fg), raw_f5, retain_graph=True, allow_unused=True)[0]
+            if (l_fg is not None and has_fg) else None)
+    g_bg = (torch.autograd.grad(_scale(l_bg), raw_f5, retain_graph=True, allow_unused=True)[0]
+            if l_bg is not None else None)
+
+    n_det = g_det.detach().float().abs().sum().item() if g_det is not None else 0.0
+    n_fg = g_fg.detach().float().abs().sum().item() if g_fg is not None else 0.0
+    n_bg = g_bg.detach().float().abs().sum().item() if g_bg is not None else 0.0
+    return n_det, n_fg, n_bg
+
+
 def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, max_norm: float = 0, **kwargs):
@@ -60,6 +93,13 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
     cur_iters = epoch * len(data_loader)
 
     teacher_model = kwargs.get('teacher_model', None)
+
+    # FG/BG-Decoupled GAM state
+    adaptive_cfg = getattr(criterion, 'distill_adaptive_params', None) or {}
+    use_decoupled_gam = bool(adaptive_cfg) and adaptive_cfg.get('enabled', False) and adaptive_cfg.get('decoupled', False)
+    probe_interval = max(int(adaptive_cfg.get('grad_probe_interval', 4)), 1) if use_decoupled_gam else 1
+    r_fg_sum, r_fg_cnt = 0.0, 0
+    r_bg_sum, r_bg_cnt = 0.0, 0
 
     for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         samples = samples.to(device)
@@ -91,14 +131,29 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
                 loss_dict = criterion(outputs, targets, **metas)
 
             loss = sum(loss_dict.values())
+
+            # FG/BG decoupled gradient probing (before the real backward, AMP-safe)
+            if use_decoupled_gam and (i % probe_interval == 0):
+                probe = _probe_decoupled_grads(loss_dict, criterion, outputs.get('distill_raw_f5', None), scaler)
+                if probe is not None:
+                    n_det, n_fg, n_bg = probe
+                    n_total = n_det + n_fg + n_bg
+                    if n_total > 1e-8 and math.isfinite(n_total):
+                        if getattr(criterion, '_last_has_fg', False):
+                            r_fg_sum += (n_fg / n_total) * 100.0
+                            r_fg_cnt += 1
+                        r_bg_sum += (n_bg / n_total) * 100.0
+                        r_bg_cnt += 1
+
             scaler.scale(loss).backward()
 
             if max_norm > 0:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
 
-            # Collect gradient
-            if dist_utils.is_main_process() and hasattr(criterion, 'distill_adaptive_params') and \
+            # Collect gradient (original single-path GAM only; skipped when decoupled)
+            if dist_utils.is_main_process() and not use_decoupled_gam and \
+               hasattr(criterion, 'distill_adaptive_params') and \
                getattr(criterion, 'distill_adaptive_params') and \
                criterion.distill_adaptive_params.get('enabled', False):
                 pct = _compute_encoder_transformer_grad_percentage(model)
@@ -114,11 +169,26 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
             loss_dict = criterion(outputs, targets, **metas)
 
             loss : torch.Tensor = sum(loss_dict.values())
+
+            # FG/BG decoupled gradient probing (before the real backward)
+            if use_decoupled_gam and (i % probe_interval == 0):
+                probe = _probe_decoupled_grads(loss_dict, criterion, outputs.get('distill_raw_f5', None), scaler)
+                if probe is not None:
+                    n_det, n_fg, n_bg = probe
+                    n_total = n_det + n_fg + n_bg
+                    if n_total > 1e-8 and math.isfinite(n_total):
+                        if getattr(criterion, '_last_has_fg', False):
+                            r_fg_sum += (n_fg / n_total) * 100.0
+                            r_fg_cnt += 1
+                        r_bg_sum += (n_bg / n_total) * 100.0
+                        r_bg_cnt += 1
+
             optimizer.zero_grad()
             loss.backward()
 
-            # Collect gradient
-            if dist_utils.is_main_process() and hasattr(criterion, 'distill_adaptive_params') and \
+            # Collect gradient (original single-path GAM only; skipped when decoupled)
+            if dist_utils.is_main_process() and not use_decoupled_gam and \
+               hasattr(criterion, 'distill_adaptive_params') and \
                getattr(criterion, 'distill_adaptive_params') and \
                criterion.distill_adaptive_params.get('enabled', False):
                 pct = _compute_encoder_transformer_grad_percentage(model)
@@ -159,7 +229,26 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}, encoder_grad_percentages
+    train_stats = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+    # Aggregate FG/BG gradient ratio stats across GPUs for the DecoupledGAMController
+    gam_stats = None
+    if use_decoupled_gam:
+        stats_tensor = torch.tensor(
+            [r_fg_sum, float(r_fg_cnt), r_bg_sum, float(r_bg_cnt)],
+            dtype=torch.float64,
+            device=device,
+        )
+        if dist_utils.is_dist_available_and_initialized():
+            torch.distributed.all_reduce(stats_tensor, op=torch.distributed.ReduceOp.SUM)
+
+        gam_stats = {
+            'avg_r_fg': (stats_tensor[0] / stats_tensor[1]).item() if stats_tensor[1].item() > 0 else None,
+            'avg_r_bg': (stats_tensor[2] / stats_tensor[3]).item() if stats_tensor[3].item() > 0 else None,
+        }
+
+    train_stats['gam_stats'] = gam_stats
+    return train_stats, encoder_grad_percentages
 
 
 @torch.no_grad()

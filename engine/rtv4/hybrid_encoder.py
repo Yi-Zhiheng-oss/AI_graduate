@@ -414,6 +414,7 @@ class HybridEncoder(nn.Module):
         proj_feats = [self.input_proj[i](feat) for i, feat in enumerate(feats)]
 
         distill_student_output = None
+        raw_f5_feat = None
 
         # encoder
         if self.num_encoder_layers > 0:
@@ -427,6 +428,8 @@ class HybridEncoder(nn.Module):
                 else:
                     # pos_embed is registered as buffer (done in inference wrapper), already on correct device
                     pos_embed = getattr(self, f'pos_embed{enc_ind}', None)
+                    if pos_embed is not None and pos_embed.device != src_flatten.device:
+                        pos_embed = pos_embed.to(src_flatten.device)
 
                 memory :torch.Tensor = self.encoder[i](src_flatten, src_mask=None, pos_embed=pos_embed)
 
@@ -436,6 +439,8 @@ class HybridEncoder(nn.Module):
                 # Apply feature projector to F5
                 if self.training and self.feature_projector is not None and enc_ind == self.encoder_idx_for_distillation:
                     # _logger.info(f"[HybridEncoder] Feature size: {h}x{w}")
+                    # Keep the un-projected F5 (with full autograd graph) as the FG/BG gradient probing node
+                    raw_f5_feat = proj_feats[enc_ind]
                     distill_student_output = self.feature_projector(proj_feats[enc_ind].permute(0, 2, 3, 1)).permute(0, 3, 1, 2) # [B, distill_teacher_dim, H, W]
 
 
@@ -459,5 +464,10 @@ class HybridEncoder(nn.Module):
             outs.append(out)
 
         if self.training and distill_student_output is not None:
-            return outs, distill_student_output
+            # Pack dict: student_feat is the projected feature used by the distill loss,
+            # raw_f5 keeps the un-projected AIFI output F5 for gradient probing (FG/BG-Decoupled GAM)
+            return outs, {
+                'student_feat': distill_student_output,
+                'raw_f5': raw_f5_feat,
+            }
         return outs
